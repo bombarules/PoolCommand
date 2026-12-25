@@ -11,6 +11,27 @@ jobs:
     steps:
       - name: Check out the repo
         uses: actions/checkout@v4
+
+      # Upload PoolCommand-repo.zip from your phone and this step unpacks it into
+      # normal files in the repo and removes the zip.
+      - name: Unpack uploaded zip (if any)
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "No zip to unpack"; exit 0; fi
+          for z in "${zips[@]}"; do
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            if [ ! -d "$tmp/PoolCommand/app" ]; then echo "::error::$z has no PoolCommand/app folder"; exit 1; fi
+            rm -rf "$tmp/.github"        # this workflow file is managed separately
+            cp -a "$tmp"/. .
+            rm -f "$z"
+          done
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          if git commit -m "Unpack uploaded zip"; then git push origin HEAD:"${GITHUB_REF_NAME:-main}"; else echo "Nothing new to commit"; fi
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -20,9 +41,15 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Build the debug APK
+      - name: Build the APK
         working-directory: PoolCommand
-        run: gradle assembleDebug --no-daemon
+        run: |
+          for attempt in 1 2 3; do
+            if gradle assembleDebug --no-daemon; then exit 0; fi
+            echo "Build attempt $attempt failed, retrying in 20 seconds"
+            sleep 20
+          done
+          exit 1
       - name: Name the APK
         run: cp PoolCommand/app/build/outputs/apk/debug/app-debug.apk PoolCommand.apk
       - name: Upload the APK
@@ -30,11 +57,18 @@ jobs:
         with:
           name: PoolCommand-APK
           path: PoolCommand.apk
-      - name: Publish a download link on the Releases page
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: PoolCommand APK (latest)
-          body: Open this page on your phone, tap PoolCommand.apk, then open the file to install. The version number is at the bottom of the More tab.
-          files: PoolCommand.apk
-          overwrite_files: true
+
+      # Publishes the APK as a Release, so phones can show "A newer PoolCommand is ready"
+      # and download it with one tap. Keeps the newest 5 and removes older ones.
+      - name: Publish the APK for one-tap updates
+        if: github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' PoolCommand/app/build.gradle.kts | head -n1)
+          gh release create "v${ver}-b${GITHUB_RUN_NUMBER}" PoolCommand.apk --target "$(git rev-parse HEAD)" --latest \
+            --title "PoolCommand ${ver} (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Install: download PoolCommand.apk on the phone, open it, tap Install. From 2.2 on, it installs over the old one and keeps your data."
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | while read -r old; do
+            [ -n "$old" ] && gh release delete "$old" --cleanup-tag --yes || true
+          done
